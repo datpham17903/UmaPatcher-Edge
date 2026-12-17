@@ -8,7 +8,8 @@ object GameChecker {
         "jp.co.cygames.umamusume",
         "com.komoe.kmumamusumegp",
         "com.komoe.umamusumeofficial",
-        "com.kakaogames.umamusume"
+        "com.kakaogames.umamusume",
+        "com.cygames.umamusume"
     )
 
     var currentPackageName: String? = null

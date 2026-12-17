@@ -54,6 +54,15 @@ private const val MOD_ARM64_LIB_NAME = "libmain-arm64-v8a.so"
 private const val APK_ARM64_LIB_DIR = "lib/arm64-v8a"
 private const val APK_ARM64_LIB_PATH = "$APK_ARM64_LIB_DIR/libmain.so"
 private const val APK_ORIG_ARM64_LIB_PATH = "$APK_ARM64_LIB_DIR/libmain_orig.so"
+private const val APK_ORIG_APK_LIB_PATH = "$APK_ARM64_LIB_DIR/liborig_apk.so"
+private const val APK_BRIDGE_ARM64_LIB_PATH = "$APK_ARM64_LIB_DIR/libuma_bridge.so"
+private const val LIBMAIN_PROXY_ASSET = "libmain_proxy_arm64.so"
+private const val ORIG_BASE_COPY_NAME = "orig_base_input.apk"
+private const val CLASSES6_NAME = "classes6.dex"
+private const val CLASSES6_PATCHED_ASSET = "classes6_patched.dex"
+private const val CLASSES6_ORIG_CRC = 0xad4ec930L
+private const val CLASSES6_PATCHED_CRC = 0xca160f7dL
+private const val CLASSES6_SIZE = 2992L
 
 private const val LEGACY_MOUNT_SCRIPT_DIR = "/data/adb/umapatcher"
 
@@ -162,7 +171,7 @@ class AppPatcher(
         val arm64LibDir = appApkDir.resolve("lib/arm64")
 
         if (RootUtils.testDirectory(arm64LibDir.path)) {
-            if (installModLib(modArm64Lib, arm64LibDir)) {
+            if (installModLib(context, modArm64Lib, arm64LibDir)) {
                 installPlugins(context, arm64LibDir, isDirectInstall = true)
             } else {
                 return false
@@ -216,14 +225,30 @@ class AppPatcher(
         }
     }
 
-    private fun installModLib(modLib: File, libDir: File): Boolean {
+    private fun installModLib(context: Context, modLib: File, libDir: File): Boolean {
         val lib = libDir.resolve("libmain.so")
         val origLib = libDir.resolve("libmain_orig.so")
+        val bridgeLib = libDir.resolve("libuma_bridge.so")
         if (!RootUtils.testFile(origLib.path)) {
             RootUtils.moveGameLibrary(lib.path, origLib.path)
                 .isSuccess || return false
         }
-        RootUtils.copyGameLibrary(modLib.path, lib.path)
+
+        // Reference layout: libmain.so = proxy, libuma_bridge.so = mod library
+        val proxyTmp = File(context.cacheDir, LIBMAIN_PROXY_ASSET)
+        try {
+            context.assets.open(LIBMAIN_PROXY_ASSET).use { input ->
+                proxyTmp.outputStream().use { output -> input.copyTo(output) }
+            }
+        }
+        catch (_: IOException) {
+            return false
+        }
+        val proxyCopied = RootUtils.copyGameLibrary(proxyTmp.path, lib.path).isSuccess
+        proxyTmp.delete()
+        if (!proxyCopied) return false
+
+        RootUtils.copyGameLibrary(modLib.path, bridgeLib.path)
             .isSuccess || return false
 
         return true
@@ -405,7 +430,13 @@ class AppPatcher(
             var success = true
             useZipExtractors(files) { zipFiles ->
                 val processedSplits = mutableMapOf<SplitApkType, Boolean>()
-                for (zip in zipFiles) {
+                // Process base-like splits first so the pristine base copy can be
+                // embedded into the config split's lib dir while patching it.
+                val ordered = zipFiles.sortedByDescending { z ->
+                    runCatching { z.fileHeaders.any { h -> h.fileName == "classes.dex" } }
+                        .getOrDefault(false)
+                }
+                for (zip in ordered) {
                     try {
                         if (!runBlocking { patchApk(context, zip, processedSplits) }) {
                             success = false
@@ -479,6 +510,16 @@ class AppPatcher(
         val extractDir = context.apkExtractDir
         extractZipWithProgress(context, zip, extractDir)
         zip.close()
+
+        // Keep a pristine copy of a base split: it is embedded as liborig_apk.so
+        // so the game's integrity check can read the original bytes even though
+        // the installed apk was re-zipped and re-signed.
+        if (extractDir.resolve("classes.dex").isFile) {
+            runCatching {
+                file.copyTo(context.workDir.resolve(ORIG_BASE_COPY_NAME), overwrite = true)
+            }
+        }
+
         file.delete()
 
         // Check manifest
@@ -529,9 +570,32 @@ class AppPatcher(
             if (!origLib.exists()) {
                 lib.renameTo(origLib)
             }
-            modLib.copyTo(lib)
 
-            log(context.getString(R.string.libraries_patched).format(lib.parentFile!!.name))
+            // Reference layout: libmain.so is the small proxy (it runs the
+            // original libmain's JNI_OnLoad, preloads libunity, then dlopens
+            // libuma_bridge.so and calls uma_android_init() once rendering is
+            // active). The mod library goes into the libuma_bridge.so slot.
+            runCatching {
+                context.assets.open(LIBMAIN_PROXY_ASSET).use { input ->
+                    lib.outputStream().use { output -> input.copyTo(output) }
+                }
+            }.onFailure {
+                log(context.getString(R.string.proxy_install_failed).format(it.message))
+                return false
+            }
+            modLib.copyTo(extractDir.resolve(APK_BRIDGE_ARM64_LIB_PATH), overwrite = true)
+            log(context.getString(R.string.bridge_lib_installed))
+
+            val libDir = lib.parentFile!!
+            patchUnityLib(context, libDir)
+
+            val origBase = context.workDir.resolve(ORIG_BASE_COPY_NAME)
+            if (origBase.isFile) {
+                runCatching { origBase.copyTo(libDir.resolve("liborig_apk.so"), overwrite = true) }
+                    .onSuccess { log(context.getString(R.string.liborig_apk_embedded)) }
+            }
+
+            log(context.getString(R.string.libraries_patched).format(libDir.name))
             processed = true
             libPatched = true
             processedSplits?.put(splitType, true)
@@ -555,12 +619,23 @@ class AppPatcher(
             processed = true
             processedSplits?.put(splitType, true)
 
+            patchClasses6(context, extractDir)
+
             patchExtensions(context, extractDir)
         }
 
         if (!processed) {
-            log(context.getString(R.string.invalid_apk_file_name).format(filename))
-            return false
+            if (processedSplits == null) {
+                log(context.getString(R.string.invalid_apk_file_name).format(filename))
+                return false
+            }
+
+            // Neither a base split nor an arm64 config split: it's some other
+            // split type (density, language, another ABI, ...). Pass it through
+            // unchanged (it still gets repacked and re-signed with the set) so
+            // that split sets with extra files can be patched as well.
+            log(context.getString(R.string.passing_through_split).format(filename))
+            processed = true
         }
 
         // Check if libs are patched if this is a full apk
@@ -646,6 +721,182 @@ class AppPatcher(
         } catch (e: Exception) {
             log(context.getString(R.string.documents_provider_patch_failed))
             logException(e)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Integrity-recipe steps (see outputs/HUONG-DAN.md): the game verifies
+    // its installed files at startup; the seccomp redirect in the mod lib
+    // serves the pristine copies embedded here instead.
+    // ------------------------------------------------------------------
+
+    private suspend fun patchClasses6(context: Context, extractDir: File) {
+        val dex = extractDir.resolve(CLASSES6_NAME)
+        if (!dex.isFile) return
+        try {
+            val bytes = dex.readBytes()
+            val crc = java.util.zip.CRC32().apply { update(bytes) }.value
+            if (bytes.size.toLong() != CLASSES6_SIZE || crc != CLASSES6_ORIG_CRC) {
+                log(context.getString(R.string.classes6_patch_skipped).format(crc))
+                return
+            }
+            val patched = context.assets.open(CLASSES6_PATCHED_ASSET).use { it.readBytes() }
+            val patchedCrc = java.util.zip.CRC32().apply { update(patched) }.value
+            if (patchedCrc != CLASSES6_PATCHED_CRC) {
+                log(context.getString(R.string.classes6_patch_skipped).format(patchedCrc))
+                return
+            }
+            dex.writeBytes(patched)
+            log(context.getString(R.string.classes6_patched))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log(context.getString(R.string.classes6_patch_skipped).format(0L))
+            logException(e)
+        }
+    }
+
+    private fun patchUnityLib(context: Context, libDir: File) {
+        val unity = libDir.resolve("libunity.so")
+        if (!unity.isFile) return
+        try {
+            val origCopy = libDir.resolve("libunity_orig.so")
+            if (!origCopy.exists()) {
+                unity.copyTo(origCopy, overwrite = true)
+            }
+            val bytes = unity.readBytes()
+            // 3-site engine patch: force the frame-rate global to 60
+            // (file offsets = vaddr - 0x4000 for this libunity.so layout)
+            fun b(vararg v: Int) = ByteArray(v.size) { i -> v[i].toByte() }
+            val site1Off = 0x533e6c
+            val site2Off = 0x533f50
+            val site3Off = 0x533f55
+            val site1Orig = b(0xa8, 0x68, 0x00, 0xb0, 0x00, 0x1d, 0x4d, 0xb9)
+            val site2Orig = b(0xa8, 0x68, 0x00, 0xb0)
+            val site3Orig = b(0x1d, 0x4d, 0xbd)
+            val site1New = b(0x80, 0x07, 0x80, 0x52, 0x1f, 0x20, 0x03, 0xd5)
+            val site2New = b(0x88, 0x07, 0x80, 0x52)
+            val site3New = b(0x01, 0x27, 0x1e)
+            fun matches(off: Int, expected: ByteArray): Boolean {
+                if (off + expected.size > bytes.size) return false
+                for (i in expected.indices) if (bytes[off + i] != expected[i]) return false
+                return true
+            }
+            if (matches(site1Off, site1Orig) && matches(site2Off, site2Orig) && matches(site3Off, site3Orig)) {
+                site1Orig.forEachIndexed { i, _ -> bytes[site1Off + i] = site1New[i] }
+                site2Orig.forEachIndexed { i, _ -> bytes[site2Off + i] = site2New[i] }
+                site3Orig.forEachIndexed { i, _ -> bytes[site3Off + i] = site3New[i] }
+                unity.writeBytes(bytes)
+                log(context.getString(R.string.libunity_patched))
+            } else {
+                log(context.getString(R.string.libunity_patch_skipped))
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log(context.getString(R.string.libunity_patch_skipped))
+            logException(e)
+        }
+    }
+
+    private suspend fun restoreOriginalResources(context: Context, mergedApk: File) {
+        val origBase = context.workDir.resolve(ORIG_BASE_COPY_NAME)
+        if (!origBase.isFile || !mergedApk.isFile) return
+        val tmp = context.workDir.resolve("tmp_restored.apk")
+        tmp.delete()
+        try {
+            java.util.zip.ZipFile(origBase).use { orig ->
+                fun pristine(name: String): Pair<ByteArray, Int>? {
+                    val e = orig.getEntry(name) ?: return null
+                    val data = orig.getInputStream(e).readBytes()
+                    return data to e.method
+                }
+                val arsc = pristine("resources.arsc")
+                val splits0 = pristine("res/xml/splits0.xml")
+                if (arsc == null && splits0 == null) return
+
+                java.util.zip.ZipFile(mergedApk).use { merged ->
+                    java.io.FileOutputStream(tmp).use { fos ->
+                        java.util.zip.ZipOutputStream(fos).use { zout ->
+                            val entries = merged.entries().asSequence().toList()
+                            // Stream entries in chunks: readBytes() on a single
+                            // entry (libil2cpp is ~190MB) OOMs the app heap.
+                            val buf = ByteArray(1 shl 16)
+                            for (e in entries) {
+                                if (e.name == "resources.arsc" || e.name == "res/xml/splits0.xml") continue
+                                if (e.method == java.util.zip.ZipEntry.STORED) {
+                                    // STORED needs size+crc before the entry header:
+                                    // one chunked pass to measure, then a copy pass.
+                                    var crc = java.util.zip.CRC32()
+                                    var size = 0L
+                                    merged.getInputStream(e).use { input ->
+                                        while (true) {
+                                            val n = input.read(buf)
+                                            if (n <= 0) break
+                                            crc.update(buf, 0, n)
+                                            size += n
+                                        }
+                                    }
+                                    val ze = java.util.zip.ZipEntry(e.name)
+                                    ze.method = java.util.zip.ZipEntry.STORED
+                                    ze.size = size
+                                    ze.compressedSize = size
+                                    ze.crc = crc.value
+                                    zout.putNextEntry(ze)
+                                    merged.getInputStream(e).use { input ->
+                                        while (true) {
+                                            val n = input.read(buf)
+                                            if (n <= 0) break
+                                            zout.write(buf, 0, n)
+                                        }
+                                    }
+                                    zout.closeEntry()
+                                }
+                                else {
+                                    val ze = java.util.zip.ZipEntry(e.name)
+                                    zout.putNextEntry(ze)
+                                    merged.getInputStream(e).use { input ->
+                                        while (true) {
+                                            val n = input.read(buf)
+                                            if (n <= 0) break
+                                            zout.write(buf, 0, n)
+                                        }
+                                    }
+                                    zout.closeEntry()
+                                }
+                            }
+                            fun add(name: String, src: Pair<ByteArray, Int>) {
+                                val (data, method) = src
+                                val ze = java.util.zip.ZipEntry(name)
+                                if (method == java.util.zip.ZipEntry.STORED) {
+                                    ze.method = java.util.zip.ZipEntry.STORED
+                                    ze.size = data.size.toLong()
+                                    ze.compressedSize = data.size.toLong()
+                                    ze.crc = java.util.zip.CRC32().apply { update(data) }.value
+                                }
+                                zout.putNextEntry(ze)
+                                zout.write(data)
+                                zout.closeEntry()
+                            }
+                            arsc?.let { add("resources.arsc", it) }
+                            splits0?.let { add("res/xml/splits0.xml", it) }
+                        }
+                    }
+                }
+            }
+            if (tmp.length() <= 0) return
+            if (!tmp.renameTo(mergedApk)) {
+                log(context.getString(R.string.failed_to_move_file).format(tmp.name))
+                return
+            }
+            log(context.getString(R.string.resources_restored))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log(context.getString(R.string.resources_restore_failed))
+            logException(e)
+        } finally {
+            tmp.delete()
         }
     }
 
@@ -834,6 +1085,13 @@ class AppPatcher(
             mergeResult.merged.writeApk(mergedApk, WriteProgress { _, _, _ ->
                 progress = (++written).toFloat() / totalFiles
             })
+
+            // ARSCLib's merge re-serializes resources.arsc and drops the
+            // res/xml/splits0.xml entry; put both back byte-for-byte from the
+            // pristine base apk before signing.
+            task = context.getString(R.string.restoring_resources)
+            progress = -1f
+            restoreOriginalResources(context, mergedApk)
         } catch (ex: SplitApkMerger.MergeException) {
             log(ex.message ?: context.getString(R.string.merge_no_base))
             return false
@@ -921,6 +1179,13 @@ class AppPatcher(
             mergeResult.merged.writeApk(mergedApk, WriteProgress { _, _, _ ->
                 progress = (++written).toFloat() / totalFiles
             })
+
+            // ARSCLib's merge re-serializes resources.arsc and drops the
+            // res/xml/splits0.xml entry; put both back byte-for-byte from the
+            // pristine base apk before signing.
+            task = context.getString(R.string.restoring_resources)
+            progress = -1f
+            restoreOriginalResources(context, mergedApk)
         } catch (ex: SplitApkMerger.MergeException) {
             log(ex.message ?: context.getString(R.string.merge_no_base))
             return false
