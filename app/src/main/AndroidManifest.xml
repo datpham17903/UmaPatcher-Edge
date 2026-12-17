@@ -61,5 +61,6 @@
         <package android:name="com.komoe.kmumamusumegp" />
         <package android:name="com.komoe.umamusumeofficial" />
         <package android:name="com.kakaogames.umamusume" />
+        <package android:name="com.cygames.umamusume" />
     </queries>
 </manifest>

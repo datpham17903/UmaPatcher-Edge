@@ -29,8 +29,13 @@ class PackageInstallerStatusReceiver : BroadcastReceiver() {
             }
             else -> {
                 val statusMessage = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
-                if (!statusMessage.isNullOrEmpty())
+                if (!statusMessage.isNullOrEmpty()) {
                     PatcherLauncher.log(context.getString(R.string.install_failed) + ": $statusMessage")
+                    val lowerMessage = statusMessage.lowercase()
+                    if (lowerMessage.contains("signature") || lowerMessage.contains("certificate")) {
+                        PatcherLauncher.log(context.getString(R.string.install_failed_signature_mismatch))
+                    }
+                }
                 contList.forEach { it.resume(false) }
                 contList.clear()
             }

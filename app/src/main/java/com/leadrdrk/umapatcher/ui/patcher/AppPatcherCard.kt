@@ -314,7 +314,9 @@ fun AppPatcherCard(navigator: DestinationsNavigator) {
                     directInstall = installMethod.intValue == 2,
                     shizukuInstall = false,
                     customSoUri = if (!useLatestVersion) customSoUri else null,
-                    mergeApks = mergeApksPref && installMethod.intValue == 0,
+                    // Merge also applies to "Cài đặt thường": install the merged
+                    // APK instead of the raw splits (mergeAndSaveApk(install=true)).
+                    mergeApks = mergeApksPref && (installMethod.intValue == 0 || installMethod.intValue == 1),
                     legacyInstall = installMethod.intValue == 4
                 )
             )
