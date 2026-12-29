@@ -15,16 +15,12 @@ import android.util.Log
 import androidx.datastore.preferences.core.edit
 import com.leadrdrk.umapatcher.R
 import com.leadrdrk.umapatcher.core.GameChecker
-import com.leadrdrk.umapatcher.core.GitHubReleases
 import com.leadrdrk.umapatcher.core.PrefKey
 import com.leadrdrk.umapatcher.core.PluginManager
 import com.leadrdrk.umapatcher.core.dataStore
 import com.leadrdrk.umapatcher.core.getPrefValue
 import com.leadrdrk.umapatcher.shizuku.ShizukuInstaller
 import com.leadrdrk.umapatcher.shizuku.ShizukuState
-import com.leadrdrk.umapatcher.utils.bytesToHex
-import com.leadrdrk.umapatcher.utils.downloadFileAndDigestSHA256
-import com.leadrdrk.umapatcher.utils.fetchJson
 import com.leadrdrk.umapatcher.utils.ksFile
 import com.leadrdrk.umapatcher.utils.universalKsFile
 import com.leadrdrk.umapatcher.utils.workDir
@@ -48,14 +44,14 @@ import rikka.shizuku.Shizuku
 import rikka.shizuku.ShizukuBinderWrapper
 import java.io.File
 import java.io.IOException
-import java.net.URL
 
 private const val MOD_ARM64_LIB_NAME = "libmain-arm64-v8a.so"
+private const val LIBS_VERSION = "edge-bundled-1"
 private const val APK_ARM64_LIB_DIR = "lib/arm64-v8a"
 private const val APK_ARM64_LIB_PATH = "$APK_ARM64_LIB_DIR/libmain.so"
 private const val APK_ORIG_ARM64_LIB_PATH = "$APK_ARM64_LIB_DIR/libmain_orig.so"
 private const val APK_ORIG_APK_LIB_PATH = "$APK_ARM64_LIB_DIR/liborig_apk.so"
-private const val APK_BRIDGE_ARM64_LIB_PATH = "$APK_ARM64_LIB_DIR/libuma_bridge.so"
+private const val APK_PAYLOAD_ARM64_LIB_PATH = "$APK_ARM64_LIB_DIR/libhachimi.so"
 private const val LIBMAIN_PROXY_ASSET = "libmain_proxy_arm64.so"
 private const val ORIG_BASE_COPY_NAME = "orig_base_input.apk"
 private const val CLASSES6_NAME = "classes6.dex"
@@ -228,7 +224,7 @@ class AppPatcher(
     private fun installModLib(context: Context, modLib: File, libDir: File): Boolean {
         val lib = libDir.resolve("libmain.so")
         val origLib = libDir.resolve("libmain_orig.so")
-        val bridgeLib = libDir.resolve("libuma_bridge.so")
+        val bridgeLib = libDir.resolve("libhachimi.so")
         if (!RootUtils.testFile(origLib.path)) {
             RootUtils.moveGameLibrary(lib.path, origLib.path)
                 .isSuccess || return false
@@ -572,10 +568,10 @@ class AppPatcher(
                 lib.renameTo(origLib)
             }
 
-            // Reference layout: libmain.so is the small proxy (it runs the
-            // original libmain's JNI_OnLoad, preloads libunity, then dlopens
-            // libuma_bridge.so and calls uma_android_init() once rendering is
-            // active). The mod library goes into the libuma_bridge.so slot.
+            // Reference layout: libmain.so is the small seccomp proxy (it arms a
+            // check-A redirect, runs the original libmain's JNI_OnLoad, preloads
+            // libunity, then dlopens libhachimi.so and calls uma_android_init()
+            // once rendering is active). The payload goes into the libhachimi.so slot.
             runCatching {
                 context.assets.open(LIBMAIN_PROXY_ASSET).use { input ->
                     lib.outputStream().use { output -> input.copyTo(output) }
@@ -584,11 +580,11 @@ class AppPatcher(
                 log(context.getString(R.string.proxy_install_failed).format(it.message))
                 return false
             }
-            modLib.copyTo(extractDir.resolve(APK_BRIDGE_ARM64_LIB_PATH), overwrite = true)
+            modLib.copyTo(extractDir.resolve(APK_PAYLOAD_ARM64_LIB_PATH), overwrite = true)
             log(context.getString(R.string.bridge_lib_installed))
 
             val libDir = lib.parentFile!!
-            patchUnityLib(context, libDir)
+            patchUnityLib(libDir)
 
             val origBase = context.workDir.resolve(ORIG_BASE_COPY_NAME)
             if (origBase.isFile) {
@@ -757,7 +753,11 @@ class AppPatcher(
         }
     }
 
-    private fun patchUnityLib(context: Context, libDir: File) {
+    private fun patchUnityLib(libDir: File) {
+        // Hachimi-Edge is verifier-safe and never patches libunity's .text
+        // (that region is Check-B scanned; FPS is driven from the payload on the
+        // main thread instead). Only snapshot a pristine libunity_orig.so, which
+        // the libmain proxy serves for the libunity.so file<->memory redirect.
         val unity = libDir.resolve("libunity.so")
         if (!unity.isFile) return
         try {
@@ -765,37 +765,9 @@ class AppPatcher(
             if (!origCopy.exists()) {
                 unity.copyTo(origCopy, overwrite = true)
             }
-            val bytes = unity.readBytes()
-            // 3-site engine patch: force the frame-rate global to 60
-            // (file offsets = vaddr - 0x4000 for this libunity.so layout)
-            fun b(vararg v: Int) = ByteArray(v.size) { i -> v[i].toByte() }
-            val site1Off = 0x533e6c
-            val site2Off = 0x533f50
-            val site3Off = 0x533f55
-            val site1Orig = b(0xa8, 0x68, 0x00, 0xb0, 0x00, 0x1d, 0x4d, 0xb9)
-            val site2Orig = b(0xa8, 0x68, 0x00, 0xb0)
-            val site3Orig = b(0x1d, 0x4d, 0xbd)
-            val site1New = b(0x80, 0x07, 0x80, 0x52, 0x1f, 0x20, 0x03, 0xd5)
-            val site2New = b(0x88, 0x07, 0x80, 0x52)
-            val site3New = b(0x01, 0x27, 0x1e)
-            fun matches(off: Int, expected: ByteArray): Boolean {
-                if (off + expected.size > bytes.size) return false
-                for (i in expected.indices) if (bytes[off + i] != expected[i]) return false
-                return true
-            }
-            if (matches(site1Off, site1Orig) && matches(site2Off, site2Orig) && matches(site3Off, site3Orig)) {
-                site1Orig.forEachIndexed { i, _ -> bytes[site1Off + i] = site1New[i] }
-                site2Orig.forEachIndexed { i, _ -> bytes[site2Off + i] = site2New[i] }
-                site3Orig.forEachIndexed { i, _ -> bytes[site3Off + i] = site3New[i] }
-                unity.writeBytes(bytes)
-                log(context.getString(R.string.libunity_patched))
-            } else {
-                log(context.getString(R.string.libunity_patch_skipped))
-            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            log(context.getString(R.string.libunity_patch_skipped))
             logException(e)
         }
     }
@@ -1259,9 +1231,6 @@ class AppPatcher(
         return installApks(context, arrayOf(apk))
     }
 
-    private fun getAssetDownloadUrl(assets: List<Map<String, Any>>, name: String) =
-        assets.find { it["name"] as String == name }?.get("browser_download_url") as String?
-
     private suspend fun copyCustomSo(context: Context): String? {
         task = context.getString(R.string.copying_custom_so)
         progress = -1f
@@ -1291,77 +1260,26 @@ class AppPatcher(
     }
 
     private suspend fun syncModLibs(context: Context): String? {
+        // The Hachimi-Edge payload ships bundled as an asset (installed as
+        // libhachimi.so). No GitHub download: the release is self-contained and
+        // always carries the exact proxy-matched payload build.
         task = context.getString(R.string.syncing_app_libs)
 
         val libsDir = context.libsDir
         if (!libsDir.exists()) libsDir.mkdir() || return null
 
-        val currentVer = context.getPrefValue(PrefKey.APP_LIBS_VERSION) as String?
-        val modRepo = context.getPrefValue(PrefKey.HACHIMI_REPO) as String
-
-        // Try syncing the libraries
         try {
-            val releases = GitHubReleases(modRepo)
-            val latest = releases.fetchLatest()
-            val tagName = latest["tag_name"] as String
-
-            val arm64Lib = context.modArm64Lib
-
-            if (tagName == currentVer && arm64Lib.exists()) {
-                // Already up to date
-                return tagName
+            context.assets.open(MOD_ARM64_LIB_NAME).use { input ->
+                context.modArm64Lib.outputStream().use { output -> input.copyTo(output) }
             }
-
-            val assets = (latest["assets"] as ArrayList<*>).filterIsInstance<Map<String, Any>>()
-            val arm64LibUrl = URL(
-                getAssetDownloadUrl(assets, MOD_ARM64_LIB_NAME) ?:
-                throw RuntimeException("ARM64 lib asset not found")
-            )
-            val sha256Url = URL(
-                getAssetDownloadUrl(assets, "sha256.json") ?:
-                throw RuntimeException("SHA256 hash asset not found")
-            )
-
-            // First fetch the sha256 json
-            val hashes = fetchJson(sha256Url)
-
-            // Download the libraries to temporary files
-            val workDir = context.workDir
-            val arm64LibTmp = workDir.resolve(MOD_ARM64_LIB_NAME)
-
-            log(context.getString(R.string.downloading_file).format(MOD_ARM64_LIB_NAME))
-            progress = -1f
-            val arm64Sha256 = bytesToHex(downloadFileAndDigestSHA256(arm64LibUrl, arm64LibTmp) {
-                progress = it
-            })
-
-            // Check their hashes
-            if (arm64Sha256 != hashes[MOD_ARM64_LIB_NAME]) {
-                log(context.getString(R.string.corrupted_file_abort_download))
-                arm64LibTmp.delete()
-                throw IOException()
-            }
-
-            // Move the files to their destination
-            arm64LibTmp.renameTo(arm64Lib) || throw RuntimeException("Failed to move ARM64 lib")
-
-            // Update version string
             context.dataStore.edit { preferences ->
-                preferences[PrefKey.APP_LIBS_VERSION] = tagName
+                preferences[PrefKey.APP_LIBS_VERSION] = LIBS_VERSION
             }
-
             log(context.getString(R.string.app_lib_updated))
-            return tagName
+            return LIBS_VERSION
         }
         catch (ex: Exception) {
-            Log.e("AppPatcher", "Exception", ex)
-
-            // If libraries are already downloaded then let it continue
-            if (currentVer != null) {
-                log(context.getString(R.string.failed_to_sync_app_libs))
-                return currentVer
-            }
-
+            Log.e("AppPatcher", "Exception copying bundled payload", ex)
             log(context.getString(R.string.failed_to_download_app_libs))
             return null
         }
